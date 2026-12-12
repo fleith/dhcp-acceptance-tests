@@ -1,120 +1,102 @@
-import tempfile
+import contextlib
+import io
 from pathlib import Path
+import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
-from summarize_junit import (
-    RUN_STATUS_FILE,
-    classify_failures,
-    classify_runtime_failure,
-    incomplete_run_problems,
-    read_reports,
-)
+from summarize_junit import main
 
 
-REPORT = """\
-<testsuite name="compatibility" tests="3" failures="2" errors="0" skipped="0">
-  <testcase classname="dhcp_rfc8925_ipv6_only_preferred" name="known Kea behavior">
-    <failure message="No DHCPOFFER">expected difference</failure>
-  </testcase>
-  <testcase classname="dhcpv6_relay" name="unrelated regression">
-    <failure message="No RELAY-REPLY">unexpected failure</failure>
-  </testcase>
-  <testcase classname="dhcp_lease" name="passing scenario" />
-</testsuite>
-"""
+# The relevant fields from Kea 3.0.3/3.2.0 Behave output. The ACK assertion
+# shares the same error message, so the failing step is significant.
+MISSING_ROUTE = """
+<testcase name="Server returns configured classless routes in OFFER and ACK">
+  <failure type="AssertionError" message="DHCP response is missing Classless Static Route option 121">
+    Failing step: Then the transaction-specific DHCPOFFER contains the configured classless routes ... failed in 0.000s
+    Location: features/dhcp_rfc3442_classless_routes.feature:9
+    Assertion Failed: DHCP response is missing Classless Static Route option 121
+  </failure>
+</testcase>"""
+REPORT = "TESTS-dhcp_rfc3442_classless_routes.xml"
+LTS = "kea-kea-lts-v4-full"
 
 
 class SummarizeJunitTests(unittest.TestCase):
-    def test_expected_scenario_does_not_mask_unrelated_failure(self):
-        with tempfile.TemporaryDirectory() as directory:
-            report = Path(directory) / "TESTS-compatibility.xml"
-            report.write_text(REPORT, encoding="utf-8")
+    def summarize(self, cases, *, profile=LTS, outcome="failure", filename=REPORT,
+                  directory=None, attributes="", interrupted=False):
+        with tempfile.TemporaryDirectory() as temp:
+            args = ["summarize_junit.py", "--results", temp, "--run-outcome", outcome]
+            if profile:
+                args += ["--compatibility-profile", profile]
+            if cases is not None:
+                folder = Path(temp) / (directory or (profile or LTS).removesuffix("-full"))
+                folder.mkdir()
+                if interrupted:
+                    (folder / "behave-exit-status").write_text("running\n")
+                (folder / filename).write_text(
+                    f"<testsuite {attributes}>{cases}</testsuite>", encoding="utf-8"
+                )
+            output = io.StringIO()
+            with (
+                patch.object(sys, "argv", args),
+                patch.dict("os.environ", {"GITHUB_STEP_SUMMARY": ""}),
+                contextlib.redirect_stdout(output),
+                contextlib.redirect_stderr(output),
+            ):
+                code = main()
+            return code, output.getvalue()
 
-            files, totals, failures = read_reports(Path(directory))
-            expected, unexpected = classify_failures(failures, ["known Kea behavior"])
+    def test_interrupted_known_failure_is_rejected(self):
+        code, output = self.summarize(MISSING_ROUTE, interrupted=True)
+        self.assertEqual(code, 1)
+        self.assertIn("did not finish", output)
 
-        self.assertEqual(len(files), 1)
-        self.assertEqual(totals["tests"], 3)
-        self.assertEqual(totals["failures"], 2)
-        self.assertEqual([item["name"] for item in expected], ["known Kea behavior"])
-        self.assertEqual(
-            [item["name"] for item in unexpected], ["unrelated regression"]
-        )
+    def test_exact_known_kea_difference(self):
+        for profile in (LTS, "kea-kea-stable-v4-full"):
+            with self.subTest(profile=profile):
+                code, output = self.summarize(MISSING_ROUTE, profile=profile)
+                self.assertEqual(code, 0, output)
+                self.assertIn("Expected compatibility differences", output)
 
-    def test_feature_or_file_name_does_not_mark_failures_expected(self):
-        with tempfile.TemporaryDirectory() as directory:
-            report = Path(directory) / "TESTS-dhcp_rfc8925_ipv6_only_preferred.xml"
-            report.write_text(REPORT, encoding="utf-8")
-            _, _, failures = read_reports(Path(directory))
+    def test_different_profile_or_report_is_unexpected(self):
+        for options in (
+            {"profile": None},
+            {"profile": "kea-baseline-v4-full"},
+            {"profile": "kea-kea-lts-v6-full"},
+            {"profile": "kea-kea-lts-v4-known-divergences"},
+            {"profile": "isc-dhcpd-isc-final-v4-full"},
+            {"directory": "kea-kea-stable-v4"},
+            {"filename": "TESTS-other.xml"},
+        ):
+            with self.subTest(options=options):
+                self.assertEqual(self.summarize(MISSING_ROUTE, **options)[0], 1)
 
-        expected, unexpected = classify_failures(
-            failures, ["dhcp_rfc8925_ipv6_only_preferred"]
-        )
+    def test_same_feature_different_failure_or_error_is_unexpected(self):
+        for case in (
+            MISSING_ROUTE.replace("Server returns", "Another scenario returns"),
+            MISSING_ROUTE.replace("DHCPOFFER", "DHCPACK"),
+            MISSING_ROUTE.replace("is missing", "has malformed"),
+            MISSING_ROUTE.replace("AssertionError", "ValueError"),
+            MISSING_ROUTE.replace("failure", "error"),
+        ):
+            with self.subTest(case=case):
+                self.assertEqual(self.summarize(case)[0], 1)
+                self.assertEqual(self.summarize(MISSING_ROUTE + case)[0], 1)
 
-        self.assertEqual(expected, [])
-        self.assertEqual(len(unexpected), 2)
+    def test_missing_empty_skipped_and_inconsistent_evidence_fail(self):
+        for cases in (None, "", "<testcase><skipped/></testcase>", "<testcase>"):
+            with self.subTest(cases=cases):
+                self.assertEqual(self.summarize(cases, outcome="success")[0], 1)
+        self.assertEqual(self.summarize(MISSING_ROUTE, attributes='errors="1"')[0], 1)
 
-    def test_run_that_never_finished_is_incomplete(self):
-        with tempfile.TemporaryDirectory() as directory:
-            finished = Path(directory) / "finished"
-            crashed = Path(directory) / "crashed"
-            for path, status in ((finished, "1"), (crashed, "running")):
-                path.mkdir()
-                (path / "TESTS-compatibility.xml").write_text(REPORT, encoding="utf-8")
-                (path / RUN_STATUS_FILE).write_text(status + "\n", encoding="utf-8")
-            _, totals, _ = read_reports(Path(directory))
+    def test_runtime_failure_and_cancellation_fail(self):
+        self.assertEqual(self.summarize("<testcase/>")[0], 1)
+        self.assertEqual(self.summarize(MISSING_ROUTE, outcome="cancelled")[0], 1)
 
-            problems = incomplete_run_problems(Path(directory), totals)
-
-        self.assertEqual(problems, [f"behave did not finish in {crashed}"])
-
-    def test_run_with_only_skipped_scenarios_is_incomplete(self):
-        totals = {"tests": 4, "failures": 0, "errors": 0, "skipped": 4}
-
-        with tempfile.TemporaryDirectory() as directory:
-            problems = incomplete_run_problems(Path(directory), totals)
-
-        self.assertEqual(problems, ["no scenario was executed"])
-
-    def test_no_pattern_keeps_every_failure_unexpected(self):
-        failures = [
-            {"name": "failure", "source": "report.xml", "detail": "known path"}
-        ]
-
-        expected, unexpected = classify_failures(failures, [])
-
-        self.assertEqual(expected, [])
-        self.assertEqual(unexpected, failures)
-
-    def test_expected_runtime_signature_classifies_missing_junit_failure(self):
-        expected, unexpected = classify_runtime_failure(
-            "failure",
-            [],
-            "Assertion in /usr/include/c++/bits/stl_vector.h failed",
-            ["stl_vector.h"],
-        )
-
-        self.assertEqual(expected, ["stl_vector.h"])
-        self.assertEqual(unexpected, [])
-
-    def test_missing_runtime_signature_keeps_infrastructure_failure_unexpected(self):
-        expected, unexpected = classify_runtime_failure(
-            "failure",
-            [],
-            "docker pull failed",
-            ["stl_vector.h"],
-        )
-
-        self.assertEqual(expected, [])
-        self.assertEqual(unexpected, ["stl_vector.h"])
-
-    def test_failed_run_without_junit_or_runtime_signature_is_unexpected(self):
-        expected, unexpected = classify_runtime_failure(
-            "failure", [], "", []
-        )
-
-        self.assertEqual(expected, [])
-        self.assertEqual(unexpected, ["no classified JUnit scenario failure"])
+    def test_resolved_divergence_is_a_pass(self):
+        self.assertEqual(self.summarize("<testcase/>", outcome="success")[0], 0)
 
 
 if __name__ == "__main__":

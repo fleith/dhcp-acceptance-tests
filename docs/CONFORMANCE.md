@@ -119,9 +119,9 @@ rebind that same address concurrently, verifies byte-exact Option 82 echo and
 the correct relay return path, and rejects Factory B's Circuit ID when replayed
 through Factory A's relay. This deliberately tests an Option 82 based product
 extension; it must not be reported as RFC 6607 support. Run it with
-`run_option82_factory_namespace_tests.sh --compose-file docker-compose.target.yml`;
-the override must replace the bundled Kea service with the target and configure
-the three isolated one-address pools.
+`TEST_TARGET_IMAGE=my-dhcp-fixture:local bash ./run_option82_factory_namespace_tests.sh`.
+See the [external fixture contract](EXTERNAL_TARGET.md) for image, routing,
+adapter and manual CI requirements.
 
 The IPv4 observability runner supplies the integration points that cannot be
 proven from DHCP packets alone. Both reference families expose a server event

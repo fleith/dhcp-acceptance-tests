@@ -2,7 +2,7 @@
 # Run DHCP acceptance tests using docker compose.
 #
 # Usage:
-#   bash ./run_dhcp_tests.sh [--server isc-dhcpd|kea] [--ip-version v4|v6|dual]
+#   bash ./run_dhcp_tests.sh [--server isc-dhcpd|kea|external] [--ip-version v4|v6|dual]
 #       [--server-version baseline|isc-final|kea-lts|kea-stable]
 #       [--compose-file PATH]
 #       [--tags TAG_EXPRESSION]... [-- <extra compose args>]
@@ -84,6 +84,9 @@ build_compose_files() {
       ;;
   esac
 
+  if [[ "$SERVER" == external ]]; then
+    COMPOSE+=(-f "${SCRIPT_DIR}/docker-compose.external.yml")
+  fi
   COMPOSE+=("${ADDITIONAL_COMPOSE_FILES[@]}")
 }
 

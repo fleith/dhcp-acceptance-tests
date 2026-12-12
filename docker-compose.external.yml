@@ -1,0 +1,14 @@
+# Retain the network addresses, use image defaults for startup and readiness.
+services:
+  dhcp-server:
+    image: ${TEST_TARGET_IMAGE:?Set TEST_TARGET_IMAGE to a disposable DHCP fixture image}
+    build: !reset null
+    entrypoint: !reset null
+    command: !reset null
+    healthcheck: !reset null
+    environment: !reset {}
+    volumes: !reset []
+    privileged: false
+  test-runner:
+    environment:
+      TEST_SERVER_IMPL: external

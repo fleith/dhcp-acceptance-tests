@@ -9,7 +9,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-from summarize_junit import RUN_STATUS_FILE, read_reports
+from summarize_junit import RUN_STATUS_FILE
+from focused_reports import check_reports, expected_cases
 
 
 def get_interface_info(iface, family):
@@ -114,6 +115,11 @@ elif ip_version == 'v6':
     env.setdefault('TEST_SUBNET_V6', subnet)
 
 behave_args = shlex.split(os.getenv('TEST_BEHAVE_ARGS', '')) + sys.argv[1:]
+focused = env.get('TEST_REQUIRE_EXECUTED_SCENARIOS') == '1' or any(
+    arg in {'--tags=@pool_exhaustion', '--tags=@focused_robustness',
+            '--tags=@rfc8925_zero_default', '--tags=@kea3_truncated_interface_id',
+            '--tags=@known_divergence'} for arg in behave_args
+)
 if ip_version == 'v4':
     behave_args = ['--tags=~@ipv6'] + behave_args
 elif ip_version == 'v6':
@@ -135,6 +141,8 @@ if not explicitly_requests_capabilities(behave_args):
     behave_args = ['--tags=~@capability'] + behave_args
 
 results_dir = os.getenv('TEST_RESULTS_DIR', '/app/test-results/default')
+if Path('/app/test-results').resolve() not in Path(results_dir).resolve().parents:
+    sys.exit('TEST_RESULTS_DIR must be a subdirectory of /app/test-results')
 shutil.rmtree(results_dir, ignore_errors=True)
 os.makedirs(results_dir, exist_ok=True)
 if '--junit' not in behave_args:
@@ -162,16 +170,10 @@ if checkout_owner.st_uid != os.getuid():
         for name in files:
             os.chown(os.path.join(root, name), checkout_owner.st_uid, checkout_owner.st_gid)
 
-if result.returncode == 0 and env.get('TEST_REQUIRE_EXECUTED_SCENARIOS') == '1':
-    _, totals, _ = read_reports(Path(results_dir))
-    executed = max(
-        totals['tests'] - totals['failures'] - totals['errors'] - totals['skipped'],
-        0,
-    )
-    if executed == 0:
-        print(
-            '[test-runner] ERROR: focused invocation executed zero scenarios',
-            flush=True,
-        )
+if result.returncode == 0 and focused:
+    try:
+        check_reports(results_dir, expected_cases(behave_args, env))
+    except ValueError as exc:
+        print(f'[test-runner] ERROR: {exc}', file=sys.stderr)
         sys.exit(3)
 sys.exit(result.returncode)

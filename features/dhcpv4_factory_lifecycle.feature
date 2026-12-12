@@ -5,7 +5,6 @@ Feature: Independent factory lease lifecycle
 
   Background:
     Given three trusted factory relay scopes share one DHCPv4 client subnet
-    And the disposable factory lifecycle fixture is reset
     When identical client identities commit the shared address in all factories
     Then all factory owners exist in authoritative lease state
 

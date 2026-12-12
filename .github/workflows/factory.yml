@@ -1,0 +1,39 @@
+name: Factory isolation
+on:
+  workflow_dispatch:
+    inputs:
+      fixture:
+        description: Trusted disposable target image pinned by sha256 digest
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  factory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      TEST_TARGET_IMAGE: ${{ inputs.fixture }}
+      TEST_FACTORY_LIFECYCLE_COMMAND: python3 /app/test-state/adapter.py
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract the target's test adapter
+        run: |
+          [[ "$TEST_TARGET_IMAGE" =~ ^[a-z0-9][a-z0-9._:/-]*@sha256:[a-f0-9]{64}$ ]]
+          mkdir -p test-state
+          fixture=$(docker create "$TEST_TARGET_IMAGE")
+          trap 'docker rm "$fixture"' EXIT
+          docker cp "$fixture:/opt/dhcp-test/adapter.py" test-state/adapter.py
+          test -s test-state/adapter.py
+      - name: Verify all six factory scenarios
+        id: factory
+        run: bash ./run_option82_factory_namespace_tests.sh
+      - name: Check reports
+        if: always()
+        run: python3 summarize_junit.py --results test-results --run-outcome "${{ steps.factory.outcome }}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: factory-reports
+          path: test-results
+          if-no-files-found: error

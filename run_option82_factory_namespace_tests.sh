@@ -13,7 +13,7 @@ export TEST_REQUIRE_EXECUTED_SCENARIOS=1
 export TEST_RESULTS_RUN_SUFFIX=option82-factory-namespaces
 
 exec bash "$SCRIPT_DIR/run_dhcp_tests.sh" \
-  --server kea \
+  --server external \
   --ip-version v4 \
   --tags @requires_option82_factory_namespaces \
   --tags @option82_factory_namespaces \
