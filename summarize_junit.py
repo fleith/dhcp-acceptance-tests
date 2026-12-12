@@ -7,8 +7,17 @@ from pathlib import Path
 import sys
 import xml.etree.ElementTree as ET
 
-# Written by run_tests.py: "running" while behave runs, then behave's exit code.
+
 RUN_STATUS_FILE = "behave-exit-status"
+
+# These profiles use Kea 3.0.3 and 3.2.0 respectively in run_dhcp_tests.sh.
+MISSING_ROUTE_PROFILES = {"kea-kea-lts-v4-full", "kea-kea-stable-v4-full"}
+ROUTE_SCENARIO = "Server returns configured classless routes in OFFER and ACK"
+ROUTE_MESSAGE = "DHCP response is missing Classless Static Route option 121"
+ROUTE_STEP = (
+    "Failing step: Then the transaction-specific DHCPOFFER contains "
+    "the configured classless routes ... failed in "
+)
 
 
 def parse_args():
@@ -17,22 +26,8 @@ def parse_args():
     parser.add_argument("--title", default="DHCP acceptance tests")
     parser.add_argument("--summary-file")
     parser.add_argument("--run-outcome", choices=("success", "failure", "cancelled"))
-    parser.add_argument(
-        "--expected-failure",
-        action="append",
-        default=[],
-        help="Exact name of a scenario that is expected to fail (repeatable).",
-    )
-    parser.add_argument("--log-file")
-    parser.add_argument("--expected-log-pattern", action="append", default=[])
+    parser.add_argument("--compatibility-profile", help="server-version-ip-suffix from the CI matrix")
     return parser.parse_args()
-
-
-def integer_attr(element, name):
-    try:
-        return int(element.attrib.get(name, "0"))
-    except ValueError:
-        return 0
 
 
 def suite_elements(root):
@@ -41,24 +36,15 @@ def suite_elements(root):
     return list(root.findall(".//testsuite"))
 
 
-def failure_record(path, suite, case, failure):
-    searchable = " ".join(
-        value
-        for value in (
-            path.name,
-            suite.attrib.get("name", ""),
-            suite.attrib.get("classname", ""),
-            case.attrib.get("name", ""),
-            case.attrib.get("classname", ""),
-            failure.attrib.get("message", ""),
-            failure.text or "",
-        )
-        if value
-    )
+def failure_record(path, case, failure):
     return {
         "name": case.attrib.get("name", "unnamed scenario"),
         "source": path.name,
-        "detail": " ".join(searchable.split()),
+        "directory": path.parent.name,
+        "kind": failure.tag,
+        "type": failure.get("type"),
+        "message": failure.get("message"),
+        "detail": (failure.text or "").strip(),
     }
 
 
@@ -69,58 +55,49 @@ def read_reports(results_dir):
 
     for path in files:
         root = ET.parse(path).getroot()
-        for suite in suite_elements(root):
-            totals["tests"] += integer_attr(suite, "tests")
-            totals["failures"] += integer_attr(suite, "failures")
-            totals["errors"] += integer_attr(suite, "errors")
-            totals["skipped"] += integer_attr(suite, "skipped")
-            for case in suite.findall(".//testcase"):
+        suites = suite_elements(root)
+        if not suites:
+            raise ValueError(f"{path}: missing JUnit testsuite")
+        for suite in suites:
+            cases = suite.findall("testcase")
+            counts = {
+                "tests": len(cases),
+                "failures": len(suite.findall("testcase/failure")),
+                "errors": len(suite.findall("testcase/error")),
+                "skipped": len(suite.findall("testcase/skipped")),
+            }
+            for key, count in counts.items():
+                if int(suite.get(key, count)) != count:
+                    raise ValueError(f"{path}: inconsistent JUnit {key} count")
+                totals[key] += count
+            for case in cases:
                 for failure in list(case.findall("failure")) + list(case.findall("error")):
-                    failures.append(failure_record(path, suite, case, failure))
+                    failures.append(failure_record(path, case, failure))
 
     return files, totals, failures
 
 
-def classify_failures(failures, expected_names):
-    expected_names = {name.strip() for name in expected_names if name.strip()}
+def classify_failures(failures, profile=None):
+    # An ACK failure, a different assertion in the same case, and an error
+    # containing the same text must all remain release-blocking.
     expected = []
     unexpected = []
     for failure in failures:
-        if failure["name"] in expected_names:
+        if (
+            profile in MISSING_ROUTE_PROFILES
+            and failure["directory"] == profile.removesuffix("-full")
+            and failure["source"] == "TESTS-dhcp_rfc3442_classless_routes.xml"
+            and failure["name"] == ROUTE_SCENARIO
+            and failure["kind"] == "failure"
+            and failure["type"] == "AssertionError"
+            and failure["message"] == ROUTE_MESSAGE
+            and failure["detail"].startswith(ROUTE_STEP)
+            and not expected
+        ):
             expected.append(failure)
         else:
             unexpected.append(failure)
     return expected, unexpected
-
-
-def incomplete_run_problems(results_dir, totals):
-    """Report runs that stopped before behave finished, or that executed nothing."""
-    problems = [
-        f"behave did not finish in {path.parent}"
-        for path in sorted(results_dir.rglob(RUN_STATUS_FILE))
-        if path.read_text(encoding="utf-8").strip() == "running"
-    ]
-    if totals["tests"] - totals["skipped"] == 0:
-        problems.append("no scenario was executed")
-    return problems
-
-
-def classify_runtime_failure(run_outcome, failures, log_text, patterns):
-    if run_outcome not in ("failure", "cancelled"):
-        return [], []
-
-    normalized_log = log_text.lower()
-    expected_patterns = [pattern for pattern in patterns if pattern]
-    missing_patterns = [
-        pattern for pattern in expected_patterns if pattern.lower() not in normalized_log
-    ]
-    if expected_patterns and not missing_patterns:
-        return expected_patterns, []
-    if missing_patterns:
-        return [], missing_patterns
-    if not failures:
-        return [], ["no classified JUnit scenario failure"]
-    return [], []
 
 
 def markdown(
@@ -129,9 +106,7 @@ def markdown(
     totals,
     expected,
     unexpected,
-    expected_runtime,
-    unexpected_runtime,
-    incomplete,
+    problems,
 ):
     passed = max(
         totals["tests"] - totals["failures"] - totals["errors"] - totals["skipped"],
@@ -154,15 +129,9 @@ def markdown(
     if unexpected:
         lines.extend(["", "**Unexpected failures**"])
         lines.extend(f"- `{item['source']}`: {item['name']}" for item in unexpected)
-    if expected_runtime:
-        lines.extend(["", "**Expected runtime compatibility signature**"])
-        lines.extend(f"- `{pattern}`" for pattern in expected_runtime)
-    if unexpected_runtime:
-        lines.extend(["", "**Unexpected runtime failure**"])
-        lines.extend(f"- Missing expected signature: `{pattern}`" for pattern in unexpected_runtime)
-    if incomplete:
-        lines.extend(["", "**Incomplete run**"])
-        lines.extend(f"- {problem}" for problem in incomplete)
+    if problems:
+        lines.extend(["", "**Invalid test run**"])
+        lines.extend(f"- {problem}" for problem in problems)
     return "\n".join(lines) + "\n"
 
 
@@ -174,27 +143,30 @@ def emit_annotation(level, title, message):
 def main():
     args = parse_args()
     results_dir = Path(args.results)
-    files, totals, failures = read_reports(results_dir)
-    expected, unexpected = classify_failures(failures, args.expected_failure)
-    incomplete = incomplete_run_problems(results_dir, totals)
-    log_text = ""
-    if args.log_file and Path(args.log_file).exists():
-        log_text = Path(args.log_file).read_text(encoding="utf-8", errors="replace")
-    expected_runtime, unexpected_runtime = classify_runtime_failure(
-        args.run_outcome,
-        failures,
-        log_text,
-        args.expected_log_pattern,
-    )
+    try:
+        files, totals, failures = read_reports(results_dir)
+    except (ET.ParseError, ValueError, OSError) as exc:
+        print(f"Cannot verify JUnit reports: {exc}", file=sys.stderr)
+        return 1
+    expected, unexpected = classify_failures(failures, args.compatibility_profile)
+    problems = [f"behave did not finish in {path.parent}"
+                for path in results_dir.rglob(RUN_STATUS_FILE)
+                if path.read_text(encoding="utf-8").strip() == "running"]
+    if not files:
+        problems.append("No JUnit reports were produced.")
+    elif totals["tests"] <= totals["skipped"]:
+        problems.append("No scenarios executed.")
+    if args.run_outcome == "cancelled":
+        problems.append("Test run was cancelled.")
+    elif args.run_outcome == "failure" and not failures:
+        problems.append("Test command failed without a JUnit scenario failure.")
     report = markdown(
         args,
         files,
         totals,
         expected,
         unexpected,
-        expected_runtime,
-        unexpected_runtime,
-        incomplete,
+        problems,
     )
     print(report, end="")
 
@@ -207,23 +179,10 @@ def main():
         emit_annotation("warning", "Expected compatibility difference", item["name"])
     for item in unexpected:
         emit_annotation("error", "Unexpected DHCP test failure", item["name"])
-    for pattern in expected_runtime:
-        emit_annotation(
-            "warning",
-            "Expected runtime compatibility difference",
-            f"The test command failed with signature: {pattern}",
-        )
-    for pattern in unexpected_runtime:
-        emit_annotation(
-            "error",
-            "Unexpected DHCP test runtime failure",
-            f"Missing expected failure signature: {pattern}",
-        )
+    for problem in problems:
+        emit_annotation("error", "Invalid DHCP test run", problem)
 
-    for problem in incomplete:
-        emit_annotation("error", "Incomplete DHCP test run", problem)
-
-    if unexpected or unexpected_runtime or incomplete:
+    if unexpected or problems:
         return 1
     return 0
 

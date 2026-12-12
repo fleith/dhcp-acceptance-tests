@@ -39,6 +39,7 @@ run_phase() {
   docker compose "${COMPOSE[@]}" run --rm --no-deps \
     -e TEST_BEHAVE_ARGS="--tags=@${phase}" \
     -e TEST_RESULTS_DIR="/app/test-results/lifecycle-${SERVER}-${suffix}" \
+    -e TEST_REQUIRE_EXECUTED_SCENARIOS=1 \
     -e TEST_DHCPV4_CLASS_DOMAIN="$expected_domain" \
     test-runner < /dev/null
 }

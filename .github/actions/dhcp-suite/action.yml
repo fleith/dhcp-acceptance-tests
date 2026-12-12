@@ -14,8 +14,8 @@ inputs:
   artifact-path:
     description: Files to upload.
     default: test-results
-  expected-failure:
-    description: Exact name of a scenario expected to fail; the summary then decides the outcome.
+  compatibility-profile:
+    description: Versioned profile with an allowed assertion checked by the JUnit summary.
     default: ""
 
 runs:
@@ -24,7 +24,7 @@ runs:
     - name: Run tests
       id: tests
       shell: bash
-      continue-on-error: ${{ inputs.expected-failure != '' }}
+      continue-on-error: ${{ inputs.compatibility-profile != '' }}
       run: ${{ inputs.command }}
 
     - name: Publish test summary
@@ -35,7 +35,7 @@ runs:
         --results test-results
         --title "${{ inputs.title }}"
         --run-outcome "${{ steps.tests.outcome }}"
-        ${{ inputs.expected-failure != '' && format('--expected-failure "{0}"', inputs.expected-failure) || '' }}
+        --compatibility-profile "${{ inputs.compatibility-profile }}"
 
     - name: Upload reports
       if: always()

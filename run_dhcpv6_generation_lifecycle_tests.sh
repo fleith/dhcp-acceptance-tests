@@ -25,5 +25,6 @@ export TEST_RESULTS_RUN_SUFFIX=generation-lifecycle
 exec bash "$SCRIPT_DIR/run_dhcp_tests.sh" \
   --server kea \
   --ip-version v6 \
+  --tags @capability \
   --tags @rfc9915_generation_lifecycle \
   "$@"

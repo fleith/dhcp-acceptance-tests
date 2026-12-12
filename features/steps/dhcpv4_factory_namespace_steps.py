@@ -1,10 +1,14 @@
 """Option 82 scoped overlapping-address checks for a target DHCPv4 service."""
 
+from datetime import datetime
 import ipaddress
-import os
-import subprocess
 import json
+import math
+import os
+import re
 import shlex
+import subprocess
+import time
 
 from behave import given, then, when
 
@@ -17,8 +21,7 @@ from dhcpv4_support import (
     dhcp_option,
     dhcp_options,
     mac_bytes,
-    option_bytes,
-    raw_dhcp_option,
+    raw_dhcp_option_fragments,
     require_scapy_v4,
     start_dhcp_sniffer,
     build_client_packet,
@@ -122,16 +125,10 @@ def _matches(packet, xid, mac, message_types):
     )
 
 
-def _exchange(packet, xid, mac, message_types, *, stop_first=True):
-    sniffer = start_dhcp_sniffer(
-        INTERFACE,
-        timeout=RESPONSE_TIMEOUT,
-        stop_filter=(
-            (lambda candidate: _matches(candidate, xid, mac, message_types))
-            if stop_first
-            else None
-        ),
-    )
+def _exchange(packet, xid, mac, message_types):
+    # Continue capturing after the first reply. A second OFFER or an ACK
+    # followed by a NAK must be visible to the transaction assertions.
+    sniffer = start_dhcp_sniffer(INTERFACE, timeout=RESPONSE_TIMEOUT)
     sendp(packet, iface=INTERFACE, verbose=False)
     sniffer.join()
     return [
@@ -144,8 +141,9 @@ def _exchange(packet, xid, mac, message_types, *, stop_first=True):
 def _relay_option(scope):
     circuit_id = scope["circuit_id"]
     remote_id = scope["remote_id"]
-    assert len(circuit_id) <= 255, f"{scope['name']} Circuit ID is too long"
-    assert len(remote_id) <= 255, f"{scope['name']} Remote ID is too long"
+    assert len(circuit_id) + len(remote_id) + 4 <= 255, (
+        f"{scope['name']} IDs must fit in a single Option 82"
+    )
     return (
         bytes((1, len(circuit_id)))
         + circuit_id
@@ -266,6 +264,8 @@ def _complete_dora(scope, mac=None, client_id=None):
     offered_address = offered_addresses.pop()
     server_id = dhcp_option(offers[0], "server_id")
     assert server_id, f"{scope['name']} DHCPOFFER omitted Server Identifier"
+    for offer in offers:
+        _assert_relay_response(offer, scope, "DHCPOFFER", server_id)
     request = _relayed_packet(
         scope,
         mac,
@@ -286,6 +286,8 @@ def _complete_dora(scope, mac=None, client_id=None):
     assert {packet[BOOTP].yiaddr for packet in acknowledgements} == {
         offered_address
     }, f"{scope['name']} DHCPACK changed offered address {offered_address}"
+    for ack in acknowledgements:
+        _assert_relay_response(ack, scope, "DHCPACK", server_id)
     return {
         "scope": scope,
         "mac": mac,
@@ -322,30 +324,26 @@ def _cleanup_leases(context):
     _state(context)["leases"] = []
 
 
-def _assert_relay_response(packet, scope, label):
+def _assert_relay_response(packet, scope, label, server_id=None):
     expected_option = _relay_option(scope)
+    assert packet[BOOTP].op == 2, f"{scope['name']} {label} is not a BOOTREPLY"
+    if server_id is not None:
+        assert dhcp_option(packet, "server_id") == server_id, (
+            f"{scope['name']} {label} changed or omitted Server Identifier"
+        )
     assert packet[BOOTP].giaddr == scope["giaddr"], (
         f"{scope['name']} {label} changed giaddr to {packet[BOOTP].giaddr}"
     )
     assert packet.haslayer(IP) and packet[IP].dst == scope["giaddr"], (
         f"{scope['name']} {label} destination is not relay {scope['giaddr']}"
     )
-    assert packet.haslayer(UDP) and packet[UDP].dport == 67, (
+    assert packet.haslayer(UDP) and packet[UDP].sport == packet[UDP].dport == 67, (
         f"{scope['name']} {label} was not returned to relay UDP port 67"
     )
-    actual = raw_dhcp_option(
-        packet,
-        82,
-        (
-            "relay_agent_information",
-            "relay_agent_Information",
-            "relay_agent_information_option",
-        ),
-    )
-    assert actual is not None, f"{scope['name']} {label} omitted Option 82"
-    assert option_bytes(actual) == expected_option, (
-        f"{scope['name']} {label} changed Option 82: "
-        f"{option_bytes(actual)!r} != {expected_option!r}"
+    fragments = raw_dhcp_option_fragments(packet, 82)
+    assert fragments == [("options", expected_option)], (
+        f"{scope['name']} {label} changed, omitted or duplicated Option 82: "
+        f"{fragments!r}"
     )
 
 
@@ -353,6 +351,9 @@ def _assert_relay_response(packet, scope, label):
 def step_factory_scopes(context):
     require_scapy_v4()
     assert sendp is not None, "Scapy send support is required for factory tests"
+    assert math.isfinite(RESPONSE_TIMEOUT) and RESPONSE_TIMEOUT > 0.1, (
+        "Factory response timeout must exceed the sniffer startup delay"
+    )
     subnet = ipaddress.ip_network(CLIENT_SUBNET, strict=False)
     expected = ipaddress.ip_address(EXPECTED_ADDRESS)
     assert expected in subnet, (
@@ -362,19 +363,21 @@ def step_factory_scopes(context):
     assert len({scope["giaddr"] for scope in scopes}) == len(scopes), (
         "Factory relay giaddr values must be unique"
     )
-    assert len(
-        {
-            (scope["giaddr"], scope["circuit_id"], scope["remote_id"])
-            for scope in scopes
-        }
-    ) == len(scopes), "Factory relay tuples must be unique"
+    assert scopes[0]["circuit_id"] != scopes[1]["circuit_id"], (
+        "Factory A and B must use different Circuit IDs for the replay test"
+    )
     for scope in scopes:
-        ipaddress.ip_address(scope["giaddr"])
+        ipaddress.IPv4Address(scope["giaddr"])
         assert scope["circuit_id"], f"{scope['name']} Circuit ID is empty"
         assert scope["remote_id"], f"{scope['name']} Remote ID is empty"
+        _relay_option(scope)
     _install_relay_addresses(context, scopes)
     state = _state(context)
     state["scopes"] = scopes
+    # The lifecycle feature may leave a quarantined address before the
+    # packet-only feature starts. RELEASE cannot clear that quarantine.
+    if os.getenv("TEST_FACTORY_LIFECYCLE_COMMAND"):
+        step_factory_reset(context)
     if not state.get("cleanup_registered"):
         context.add_cleanup(_cleanup_leases, context)
         state["cleanup_registered"] = True
@@ -408,7 +411,8 @@ def step_factory_metadata(context):
 
 @then("every factory binding rebinds through its original relay scope")
 def step_factory_rebinds(context):
-    for lease in _state(context)["leases"]:
+    state = _state(context)
+    for lease in state["leases"]:
         xid = _new_xid()
         rebind = _relayed_packet(
             lease["scope"],
@@ -428,13 +432,27 @@ def step_factory_rebinds(context):
         assert acknowledgements, (
             f"{lease['scope']['name']} active binding was not renewed"
         )
-        assert acknowledgements[0][BOOTP].yiaddr in {
-            lease["address"],
-            "0.0.0.0",
-        }
-        _assert_relay_response(
-            acknowledgements[0], lease["scope"], "rebind DHCPACK"
-        )
+        for ack in acknowledgements:
+            assert ack[BOOTP].yiaddr in {lease["address"], "0.0.0.0"}, (
+                f"{lease['scope']['name']} rebind changed the address"
+            )
+            _assert_relay_response(
+                ack, lease["scope"], "rebind DHCPACK",
+                dhcp_option(lease["ack"], "server_id"),
+            )
+        if "baseline" in state:
+            # Only this factory can update its lease timer on this request.
+            rows = _snapshot(context)
+            baseline = state["baseline"]
+            assert set(rows) == set(baseline)
+            for key, row in rows.items():
+                if key[0] == lease["scope"]["name"]:
+                    _assert_owner(row, lease)
+                else:
+                    assert row == baseline[key], (
+                        f"Rebinding {lease['scope']['name']} changed {key}"
+                    )
+            state["baseline"] = rows
 
 
 @when("a client presents one factory Circuit ID through another factory relay")
@@ -444,7 +462,7 @@ def step_mismatched_factory_scope(context):
     forged_scope["circuit_id"] = scopes[1]["circuit_id"]
     mac = _new_mac()
     xid = _new_xid()
-    client_id = b"\xffoption82-mismatched-scope"
+    client_id = b"\x00factory-" + os.urandom(12)
     discover = _relayed_packet(
         forged_scope,
         mac,
@@ -453,9 +471,9 @@ def step_mismatched_factory_scope(context):
         client_id=client_id,
         requested=EXPECTED_ADDRESS,
     )
-    _state(context)["mismatched_responses"] = _exchange(
-        discover, xid, mac, {2, 5, 6}, stop_first=False
-    )
+    state = _state(context)
+    state["replay_client"] = (mac, client_id)
+    state["mismatched_responses"] = _exchange(discover, xid, mac, {2, 5, 6})
 
 
 @then("the mismatched relay scope receives no address offer")
@@ -468,6 +486,12 @@ def step_mismatched_factory_rejected(context):
         "Server allocated an address for a Circuit ID replayed through the "
         "wrong trusted relay"
     )
+    # Silence alone also occurs with a dead server or an exhausted pool.
+    # Retry with the same client and the correct Circuit ID as a control.
+    state = _state(context)
+    control = _complete_dora(state["scopes"][0], *state["replay_client"])
+    state["leases"].append(control)
+    assert control["address"] == EXPECTED_ADDRESS
 
 
 def _lifecycle_adapter(action):
@@ -480,20 +504,38 @@ def _lifecycle_adapter(action):
     return json.loads(result.stdout) if action == "snapshot" else None
 
 
+def _expiry_seconds(value):
+    if isinstance(value, str):
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        assert parsed.tzinfo is not None, "expires_at must include a timezone"
+        value = parsed.timestamp()
+    assert type(value) in (int, float) and math.isfinite(value), (
+        "expires_at must be an absolute timestamp"
+    )
+    return value
+
+
 def _snapshot(context):
     rows = _lifecycle_adapter("snapshot")
     assert isinstance(rows, list), "Snapshot must be a JSON array"
     result = {}
+    now = time.time()
     for row in rows:
-        assert set(row) == {"factory", "address", "state", "client_id", "mac", "expires_at"}
+        assert isinstance(row, dict) and set(row) == {
+            "factory", "address", "state", "client_id", "mac", "expires_at"
+        }, f"Invalid snapshot row: {row!r}"
         key = (row["factory"], row["address"])
         assert key not in result, f"Duplicate lease key {key}"
         assert row["state"] in {"active", "declined"}
+        assert _expiry_seconds(row["expires_at"]) > now, (
+            f"Binding {key} has expired or has a relative lifetime"
+        )
+        assert re.fullmatch(r"(?:[0-9a-f]{2})+", row["client_id"]), key
+        assert re.fullmatch(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", row["mac"]), key
         result[key] = row
     return result
 
 
-@given("the disposable factory lifecycle fixture is reset")
 def step_factory_reset(context):
     _lifecycle_adapter("reset")
     assert not _snapshot(context), "Reset must clear the disposable fixture"
@@ -507,18 +549,27 @@ def step_factory_identical(context):
     step_factory_metadata(context)
 
 
+def _assert_owner(row, lease):
+    assert row["state"] == "active"
+    assert row["client_id"] == lease["client_id"].hex()
+    assert row["mac"].lower() == lease["mac"].lower()
+
+
 @then("all factory owners exist in authoritative lease state")
 def step_factory_owners(context):
     rows = _snapshot(context)
-    leases = _state(context)["leases"]
+    state = _state(context)
+    leases = state["leases"]
     assert len(rows) == len(leases) == 3
     for lease in leases:
         assert lease["address"] == EXPECTED_ADDRESS
-        row = rows[(lease["scope"]["name"], EXPECTED_ADDRESS)]
-        assert row["state"] == "active"
-        assert row["client_id"] == lease["client_id"].hex()
-        assert row["mac"].lower() == lease["mac"].lower()
-    _state(context)["baseline"] = rows
+        key = (lease["scope"]["name"], EXPECTED_ADDRESS)
+        _assert_owner(rows[key], lease)
+        if key in state.get("baseline", {}):
+            assert rows[key] == state["baseline"][key], (
+                f"Unrelated binding {key} changed"
+            )
+    state["baseline"] = rows
 
 
 @when("Factory A releases its shared address")
@@ -535,6 +586,7 @@ def step_factory_release_state(context):
     baseline = _state(context)["baseline"]
     expected = {key: row for key, row in baseline.items() if key[0] != "factory-a"}
     assert rows == expected, "Release modified another factory or retained A"
+    _state(context)["baseline"] = rows
 
 
 @when("a replacement client commits the shared address in Factory A")
@@ -566,10 +618,8 @@ def step_factory_quarantine(context):
         if key[0] == "factory-a":
             assert row["state"] == "declined"
         else:
-            original = baseline[key]
-            assert row["state"] == "active"
-            assert row["client_id"] == original["client_id"]
-            assert row["mac"] == original["mac"]
+            assert row == baseline[key], f"Decline changed {key}"
+    _state(context)["baseline"] = rows
 
 
 @then("a contender cannot obtain Factory A's quarantined address")
@@ -577,8 +627,9 @@ def step_factory_quarantine_contender(context):
     scope = _state(context)["scopes"][0]
     mac, xid = _new_mac(), _new_xid()
     packet = _relayed_packet(scope, mac, xid, "discover", client_id=b"\x00contender")
-    replies = _exchange(packet, xid, mac, {2, 5, 6}, stop_first=False)
+    replies = _exchange(packet, xid, mac, {2, 5, 6})
     assert not [reply for reply in replies if _message_type(reply) in {2, 5}]
+    step_factory_unchanged(context)
 
 
 @when("an identical owner renews by unicast without factory metadata")
@@ -595,7 +646,7 @@ def step_factory_ambiguous(context):
         destination_ip=SERVER_IP, destination_mac=server_mac, flags=0,
     )
     _state(context)["ambiguous"] = _exchange(
-        packet, xid, lease["mac"], {2, 5, 6}, stop_first=False,
+        packet, xid, lease["mac"], {2, 5, 6},
     )
 
 

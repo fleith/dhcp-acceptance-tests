@@ -7,6 +7,7 @@ KEA_STABLE_VERSION="3.2.0"
 # excluded from MSYS path conversion.
 case "$(uname -s)" in
   MINGW*|MSYS*)
+    export MSYS2_ARG_CONV_EXCL="TEST_RESULTS_DIR=${MSYS2_ARG_CONV_EXCL:+;${MSYS2_ARG_CONV_EXCL}}"
     export MSYS2_ENV_CONV_EXCL="TEST_RESULTS_DIR;DHCPV4_SERVER_LOG_FILE;TEST_DHCPV4_SERVER_LOG_FILE;DHCPV4_STORAGE_TARGET${MSYS2_ENV_CONV_EXCL:+;${MSYS2_ENV_CONV_EXCL}}"
     ;;
 esac
@@ -20,6 +21,9 @@ select_server_profile() {
   local kea_version=""
   COMPOSE=(-f "${SCRIPT_DIR}/docker-compose.yml")
   case "$server" in
+    external)
+      [[ "$version" == baseline ]] || { echo "External images require the baseline profile"; exit 2; }
+      ;;
     isc-dhcpd)
       case "$version" in
         baseline) ;;

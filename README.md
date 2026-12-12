@@ -4,6 +4,10 @@
 
 Behavior-driven acceptance tests for DHCP servers using [Behave](https://behave.readthedocs.io/) and [Scapy](https://scapy.net/).
 
+See [local CI and resume instructions](docs/LOCAL_CI.md) for the reference
+matrix and [external target setup](docs/EXTERNAL_TARGET.md) for testing a
+custom server, including the manual factory qualification workflow.
+
 ## Why Python + Behave?
 
 - **BDD support:** Gherkin (Given/When/Then) makes DHCP scenarios read as executable requirements.
@@ -157,8 +161,7 @@ bash ./run_multi_interface_tests.sh
 bash ./run_ha_tests.sh
 
 # Target service with three Option 82 scoped duplicate-address namespaces
-bash ./run_option82_factory_namespace_tests.sh \
-  --compose-file docker-compose.target.yml
+TEST_TARGET_IMAGE=my-dhcp-fixture:local bash ./run_option82_factory_namespace_tests.sh
 
 # RFC 9915 authenticated Reconfigure against a target-service adapter
 TEST_RECONFIGURE_TRIGGER_COMMAND=/app/adapter/trigger-reconfigure \

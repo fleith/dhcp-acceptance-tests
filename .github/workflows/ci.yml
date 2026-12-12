@@ -479,6 +479,8 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+      - name: Install test dependencies
+        run: python3 -m pip install -r requirements.txt -r requirements-local-ci.txt
       - name: Validate coverage evidence and test tooling
         run: python3 -m unittest discover -s tests
 
@@ -496,70 +498,70 @@ jobs:
             server_version: isc-final
             ip_version: v4
             extra_args: ''
-            expected_failure: ''
+            compatibility_profile: ''
             artifact_suffix: full
           - name: ISC DHCP 4.4.3-P1 / v6
             server: isc-dhcpd
             server_version: isc-final
             ip_version: v6
             extra_args: ''
-            expected_failure: ''
+            compatibility_profile: ''
             artifact_suffix: full
           - name: Kea 3.0.3 LTS / v4
             server: kea
             server_version: kea-lts
             ip_version: v4
             extra_args: ''
-            expected_failure: Server returns configured classless routes in OFFER and ACK
+            compatibility_profile: kea-kea-lts-v4-full
             artifact_suffix: full
           - name: Kea 3.0.3 LTS / v6
             server: kea
             server_version: kea-lts
             ip_version: v6
             extra_args: --tags @ipv6 --tags ~@kea3_malformed_relay_isolated
-            expected_failure: ''
+            compatibility_profile: ''
             artifact_suffix: full
           - name: Kea 3.0.3 LTS / v6 truncated relay Interface-ID
             server: kea
             server_version: kea-lts
             ip_version: v6
             extra_args: --tags @kea3_truncated_interface_id
-            expected_failure: ''
+            compatibility_profile: ''
             artifact_suffix: truncated-interface-id
           - name: Kea 3.2.0 stable / v4
             server: kea
             server_version: kea-stable
             ip_version: v4
             extra_args: ''
-            expected_failure: Server returns configured classless routes in OFFER and ACK
+            compatibility_profile: kea-kea-stable-v4-full
             artifact_suffix: full
           - name: Kea 3.2.0 stable / v6
             server: kea
             server_version: kea-stable
             ip_version: v6
             extra_args: --tags @ipv6 --tags ~@kea3_malformed_relay_isolated
-            expected_failure: ''
+            compatibility_profile: ''
             artifact_suffix: full
           - name: Kea 3.2.0 stable / v6 truncated relay Interface-ID
             server: kea
             server_version: kea-stable
             ip_version: v6
             extra_args: --tags @kea3_truncated_interface_id
-            expected_failure: ''
+            compatibility_profile: ''
             artifact_suffix: truncated-interface-id
           - name: Kea baseline / IPv4 known divergences
             server: kea
             server_version: baseline
             ip_version: v4
             extra_args: --tags @known_divergence --tags @ipv4
-            expected_failure: ''
+            compatibility_profile: ''
             artifact_suffix: known-divergences
           - name: Kea baseline / IPv6 known divergences
             server: kea
             server_version: baseline
             ip_version: v6
             extra_args: --tags @known_divergence --tags @ipv6
-            expected_failure: ''
+            compatibility_profile: ''
             artifact_suffix: known-divergences
     steps:
       - name: Check out repository
@@ -578,4 +580,4 @@ jobs:
           artifact-path: |-
             test-results
             compatibility.log
-          expected-failure: ${{ matrix.expected_failure }}
+          compatibility-profile: ${{ matrix.compatibility_profile }}
